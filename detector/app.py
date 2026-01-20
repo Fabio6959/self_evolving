@@ -580,10 +580,22 @@ if __name__ == '__main__':
     # Update globals
     vlm_model = args.vlm_model
     
-    # Initialize OpenAI client
+    # Initialize OpenAI client with timeout
+    import httpx
     api_key = os.environ.get("OPENAI_API_KEY", "")
     base_url = os.getenv('OPENAI_BASE_URL', 'https://api.openai.com/v1')
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    
+    # Handle proxy settings
+    http_proxy = os.getenv('HTTP_PROXY')
+    https_proxy = os.getenv('HTTPS_PROXY')
+    proxies = {}
+    if http_proxy:
+        proxies['http://'] = http_proxy
+    if https_proxy:
+        proxies['https://'] = https_proxy
+    
+    http_client = httpx.Client(proxies=proxies if proxies else None, timeout=60.0)
+    client = OpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
     
     # Load model
     print("Loading detection model...")

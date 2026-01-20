@@ -163,9 +163,22 @@ def init_openai_client():
     if not config["openai"]["api_key"]:
         raise ValueError("OpenAI API key not set")
     
+    # Handle proxy settings (disable SOCKS proxy to avoid httpx errors)
+    import httpx
+    http_proxy = os.getenv('HTTP_PROXY')
+    https_proxy = os.getenv('HTTPS_PROXY')
+    proxies = {}
+    if http_proxy:
+        proxies['http://'] = http_proxy
+    if https_proxy:
+        proxies['https://'] = https_proxy
+    
+    http_client = httpx.Client(proxies=proxies if proxies else None, timeout=120.0) if proxies else httpx.Client(timeout=120.0)
+    
     openai_client = OpenAI(
         api_key=config["openai"]["api_key"],
-        base_url=config["openai"].get("base_url")
+        base_url=config["openai"].get("base_url"),
+        http_client=http_client
     )
 
 def check_services_health():
@@ -293,10 +306,16 @@ def generate_control_sequence(task_desc: str, scene_info: dict, task_type: str =
         for chunk in response:
             if chunk.choices and chunk.choices[0].delta.content is not None:
                 output += chunk.choices[0].delta.content
+                try:
                 print(chunk.choices[0].delta.content, end='', flush=True)
+                except (BrokenPipeError, OSError):
+                    pass  # Ignore broken pipe errors
             if time.time() - start > 600:
                 raise Exception("OpenAI API timeout")
+        try:
         print(f'\n[{time.time()-start:.2f}s] Querying OpenAI API...Done')
+        except (BrokenPipeError, OSError):
+            pass
         control_plan = safe_extract_json_strong(output)
 
         try:
@@ -706,8 +725,14 @@ def process_task():
             for chunk in response:
                 if chunk.choices and chunk.choices[0].delta.content is not None:
                     output += chunk.choices[0].delta.content
+                    try:
                     print(chunk.choices[0].delta.content, end='', flush=True)
+                    except (BrokenPipeError, OSError):
+                        pass  # Ignore broken pipe errors
+            try:
             print(f'\n[{time.time()-start:.2f}s] Querying OpenAI API...Done')
+            except (BrokenPipeError, OSError):
+                pass
             content = safe_extract_json_strong(output)
             # Parse objects to detect
             objects_to_detect = content.get("object_to_detect", [])
@@ -730,12 +755,8 @@ def process_task():
         if services_status.get("match_grasp").get("status") != 'error':
             use_anygrasp = True
         else:
-            print(f'Current time: {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())}, anygrasp service unavailable, waiting for service restart!!')
-            input("Press any key to continue")
-            while services_status.get("match_grasp").get("status") == 'error':
-                services_status = check_services_health()
-                input("Press any key to continue")
-            use_anygrasp = True
+            print(f'Current time: {time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())}, anygrasp service unavailable, continuing without anygrasp...')
+            use_anygrasp = False
         i = 0
         for obj_name in objects_to_detect:
             front_intrinsics = scene_data['camera_params'].get('intrinsics', [[]])[0]  # 0 is front, 1 is side

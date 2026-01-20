@@ -29,7 +29,7 @@ robot_init_rot_rpy_range: [0, 0, 1, 0, 0, 1, 0, 0, 1]  # Robot initial rotation 
 
 # Object Variation Parameters
 obj_variation_mode: episode  # Object variation mode: xy (change position) or episode (change episode)
-obj_episode_range: [0, 24]  # Object episode range [start, end]
+obj_episode_range: [0, 1]  # Object episode range [start, end] - 只运行一次任务
 
 # Output and Logging Configuration
 log_level: INFO  # Log level
