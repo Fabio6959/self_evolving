@@ -63,7 +63,9 @@ class SimplerVLAAgent:
                 - 'terminate_episode': np.ndarray of shape (1,), 1 if episode should be terminated, 0 otherwise
         """
         if len(self.action_queue) == 0:
+            print("Action queue empty, calling add_new_action...")
             self.add_new_action(image, depth, camera_params, obs, task_description)
+            print(f"add_new_action completed, queue size: {len(self.action_queue)}")
         
         action, raw_action = self.action_queue.popleft()
 
@@ -267,13 +269,35 @@ class SimplerVLAAgent:
 
                 for name, data in depth_pickles:
                     files.append(('depth', (name, data)))
+                print(f"Sending request to Controller at {self.base_url}/process_frame...")
                 ret = requests.post(
                     self.base_url+"/process_frame",
                     data={"text": text, "camera_params": json.dumps(camera_params)},
                     files=files,
+                    timeout=300,  # 设置5分钟超时
                 )
-                response = ret.json().get('response')
+                print(f"Controller responded with status {ret.status_code}")
+                # Check HTTP status
+                if ret.status_code != 200:
+                    raise ValueError(f"Controller returned status {ret.status_code}: {ret.text[:200]}")
+                ret_json = ret.json()
+                # Check for errors in response
+                if 'error' in ret_json:
+                    raise ValueError(f"Controller returned error: {ret_json.get('error', 'Unknown error')}")
+                response = ret_json.get('response')
+                # Debug: Check response format
+                if response is None:
+                    raise ValueError(f"Controller returned None response. Full response: {ret_json}")
+                if not isinstance(response, (list, np.ndarray)):
+                    raise ValueError(f"Controller returned invalid response type: {type(response)}, value: {response}")
+                if len(response) == 0:
+                    raise ValueError("Controller returned empty response list")
                 raw_actions = np.array(response)
+                # Ensure raw_actions is at least 2D
+                if raw_actions.ndim == 0:
+                    raise ValueError(f"raw_actions is 0-dimensional (scalar): {raw_actions}")
+                if raw_actions.ndim == 1:
+                    raw_actions = raw_actions.reshape(1, -1)
                 raw_actions[:,-2] = -raw_actions[:,-4]
                 raw_actions[:,-4] = 0
                 raw_actions[:,:2] = obs['agent']['base_pose'][:2]-raw_actions[:,:2]

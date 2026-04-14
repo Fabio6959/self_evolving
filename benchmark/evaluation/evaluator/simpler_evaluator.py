@@ -57,8 +57,9 @@ class SimplerEvaluator(BaseEvaluator):
         
         Configure necessary environment variables and system settings
         """
-        # Prevent display issues
-        os.environ["DISPLAY"] = ""
+        # Enable display for visualization
+        if "DISPLAY" not in os.environ or not os.environ.get("DISPLAY"):
+            os.environ["DISPLAY"] = ":0.0"
         # Prevent JAX processes from occupying all GPU memory
         os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
         
@@ -148,7 +149,9 @@ class SimplerEvaluator(BaseEvaluator):
         # Prepare evaluation arguments
         eval_args = self._prepare_evaluation_args()
         # Execute evaluation
+        print("准备调用maniskill2_evaluator...")
         success_arr = maniskill2_evaluator(self.model, eval_args)
+        print(f"maniskill2_evaluator完成，结果: {success_arr}")
 
         # Calculate statistical results
         total_episodes = len(success_arr)

@@ -67,7 +67,7 @@ Safety Requirements:
 3. Maintain safe clearance during movements""",
     'detection_request':'''You are a detection planning assistant for a robotic system. Your job is to analyze task descriptions and identify which objects need to be detected.
 
-You MUST return a JSON response with ONLY an "object_to_detect" array containing the names of objects that need to be detected.
+You MUST return a json response with ONLY an "object_to_detect" array containing the names of objects that need to be detected. Please respond in json format.
 
 Example:
 For the task "put the banana on the plate", you should return: {"object_to_detect": ["banana", "plate"]}
