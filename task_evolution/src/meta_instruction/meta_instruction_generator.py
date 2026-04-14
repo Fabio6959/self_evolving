@@ -3,10 +3,6 @@
 
 基于失败诊断结果，通过"逆向工程"生成Meta-Instruction（元指令）。
 这是核心创新模块。
-
-核心改进：
-1. 反思机制（Reflection）：记录失败历史，让GPT反思之前失败的原因
-2. 避免重复：生成新指令时考虑已尝试过的失败策略
 """
 
 from typing import Dict, Any, Optional, List
@@ -94,8 +90,7 @@ class MetaInstructionGenerator:
         self,
         task_description: str,
         failure_diagnosis: Dict[str, Any],
-        original_instruction: Optional[str] = None,
-        failed_attempts_history: Optional[List[Dict[str, Any]]] = None
+        original_instruction: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
         生成Meta-Instruction候选列表
@@ -104,11 +99,6 @@ class MetaInstructionGenerator:
             task_description: 原始任务描述
             failure_diagnosis: 失败诊断结果（来自FailureDiagnoser）
             original_instruction: 原始指令（如果与task_description不同）
-            failed_attempts_history: 之前失败的尝试历史，用于反思机制
-                每个元素包含：
-                - meta_instruction: 尝试过的元指令
-                - failure_reason: 失败原因
-                - diagnosis: 当时的诊断结果
         
         Returns:
             Meta-Instruction候选列表，每个元素包含：
@@ -118,23 +108,27 @@ class MetaInstructionGenerator:
                 - confidence: 置信度
         """
         try:
+            # 构建生成提示词
             prompt = self._build_generation_prompt(
                 task_description,
                 failure_diagnosis,
-                original_instruction,
-                failed_attempts_history
+                original_instruction
             )
             
+            # 调用LLM生成Meta-Instructions
             candidates = self._call_llm_for_meta_instructions(prompt)
             
-            validated_candidates = self._validate_candidates(candidates, failed_attempts_history)
+            # 验证和过滤候选
+            validated_candidates = self._validate_candidates(candidates)
             
+            # 排序候选（按置信度）
             sorted_candidates = sorted(
                 validated_candidates,
                 key=lambda x: x.get('confidence', 0.0),
                 reverse=True
             )
             
+            # 返回前k个候选
             result = sorted_candidates[:self.max_candidates]
             
             logger.info(f"生成了{len(result)}个Meta-Instruction候选")
@@ -148,17 +142,15 @@ class MetaInstructionGenerator:
         self,
         task_description: str,
         failure_diagnosis: Dict[str, Any],
-        original_instruction: Optional[str] = None,
-        failed_attempts_history: Optional[List[Dict[str, Any]]] = None
+        original_instruction: Optional[str] = None
     ) -> str:
         """
-        构建Meta-Instruction生成提示词（含反思机制）
+        构建Meta-Instruction生成提示词
         
         Args:
             task_description: 任务描述
             failure_diagnosis: 失败诊断
             original_instruction: 原始指令
-            failed_attempts_history: 之前失败的尝试历史
         
         Returns:
             提示词字符串
@@ -167,53 +159,28 @@ class MetaInstructionGenerator:
         symptoms = failure_diagnosis.get('symptoms', [])
         suggested_fix = failure_diagnosis.get('suggested_fix', '')
         confidence = failure_diagnosis.get('confidence', 0.5)
-        
-        reflection_section = ""
-        if failed_attempts_history and len(failed_attempts_history) > 0:
-            reflection_section = "\n\n【重要】反思机制 - 之前的失败尝试：\n"
-            reflection_section += "以下是之前尝试过的元指令及其失败原因，请仔细分析并避免重复相同的错误：\n\n"
-            
-            for i, attempt in enumerate(failed_attempts_history, 1):
-                meta_inst = attempt.get('meta_instruction', 'Unknown')
-                fail_reason = attempt.get('failure_reason', 'Unknown')
-                diag = attempt.get('diagnosis', {})
-                diag_root = diag.get('root_cause', 'Unknown') if isinstance(diag, dict) else 'Unknown'
-                
-                reflection_section += f"尝试 #{i}:\n"
-                reflection_section += f"- 元指令: {meta_inst}\n"
-                reflection_section += f"- 失败原因: {fail_reason}\n"
-                reflection_section += f"- 当时诊断: {diag_root}\n\n"
-            
-            reflection_section += """
-【反思要求】：
-1. 分析这些失败尝试的共同模式：是什么导致了它们都失败？
-2. 是否存在某种隐含的物理约束或环境限制被忽略了？
-3. 新的元指令必须与之前失败的指令有本质区别
-4. 考虑是否需要完全不同的策略方向，而不是微调参数
-"""
+        num_candidates = self.max_candidates
         
         prompt = f"""你是一个机器人任务规划专家。你的任务是基于失败诊断，通过"逆向工程"生成新的Meta-Instruction（元指令）。
 
 原始任务: {task_description}
 {'' if not original_instruction else f'原始指令: {original_instruction}'}
 
-当前失败诊断:
+失败诊断:
 - 根本原因: {root_cause}
 - 症状: {', '.join(symptoms) if symptoms else '无'}
 - 建议修复: {suggested_fix}
 - 诊断置信度: {confidence:.2f}
-{reflection_section}
 
 你的任务是生成{self.max_candidates}个Meta-Instruction候选。Meta-Instruction应该：
 1. 是一个简化的或替代的子任务
 2. 能够解决失败的根本原因
 3. 是物理上可实现的（不要生成"关闭重力"这样的指令）
 4. 可以作为原始任务的"垫脚石"或替代策略
-5. {"【重要】必须与之前失败的尝试有本质区别，不要重复相似的策略" if failed_attempts_history and len(failed_attempts_history) > 0 else ""}
 
 每个Meta-Instruction应该包含：
 - meta_instruction: 元指令文本（清晰、具体、可执行）
-- reasoning: 为什么这个元指令能解决失败原因（{"并解释为什么这次会成功而之前失败" if failed_attempts_history and len(failed_attempts_history) > 0 else ""}）
+- reasoning: 为什么这个元指令能解决失败原因
 - expected_outcome: 执行这个元指令后预期会发生什么
 - confidence: 你对这个元指令的置信度（0-1）
 
@@ -411,58 +378,38 @@ class MetaInstructionGenerator:
                     pass
             return []
     
-    def _validate_candidates(
-        self,
-        candidates: List[Dict[str, Any]],
-        failed_attempts_history: Optional[List[Dict[str, Any]]] = None
-    ) -> List[Dict[str, Any]]:
+    def _validate_candidates(self, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
         验证和过滤Meta-Instruction候选
         
         Args:
             candidates: 候选列表
-            failed_attempts_history: 之前失败的尝试历史（用于去重）
         
         Returns:
             验证后的候选列表
         """
         validated = []
         
-        failed_instructions = set()
-        if failed_attempts_history:
-            for attempt in failed_attempts_history:
-                failed_inst = attempt.get('meta_instruction', '').lower().strip()
-                if failed_inst:
-                    failed_instructions.add(failed_inst)
-        
         for candidate in candidates:
+            # 检查必需字段
             if 'meta_instruction' not in candidate:
                 logger.warning("候选缺少meta_instruction字段，跳过")
                 continue
             
             meta_instruction = candidate['meta_instruction']
             
+            # 验证元指令格式
             if not validate_meta_instruction(meta_instruction):
                 logger.warning(f"元指令格式无效，跳过: {meta_instruction[:50]}")
                 continue
             
+            # 物理可行性检查（如果启用）
             if self.enable_physics_check:
                 if not self._check_physics_feasibility(meta_instruction):
                     logger.warning(f"元指令物理上不可行，跳过: {meta_instruction[:50]}")
                     continue
             
-            meta_lower = meta_instruction.lower().strip()
-            if meta_lower in failed_instructions:
-                logger.warning(f"元指令与之前失败的尝试重复，跳过: {meta_instruction[:50]}")
-                continue
-            
-            similarity_threshold = 0.8
-            for failed_inst in failed_instructions:
-                similarity = self._compute_similarity(meta_lower, failed_inst)
-                if similarity > similarity_threshold:
-                    logger.warning(f"元指令与之前失败的尝试过于相似（相似度={similarity:.2f}），跳过: {meta_instruction[:50]}")
-                    continue
-            
+            # 添加默认值
             if 'reasoning' not in candidate:
                 candidate['reasoning'] = "未提供理由"
             if 'expected_outcome' not in candidate:
@@ -473,28 +420,6 @@ class MetaInstructionGenerator:
             validated.append(candidate)
         
         return validated
-    
-    def _compute_similarity(self, text1: str, text2: str) -> float:
-        """
-        计算两个文本的相似度（基于Jaccard）
-        
-        Args:
-            text1: 文本1
-            text2: 文本2
-        
-        Returns:
-            相似度（0-1）
-        """
-        words1 = set(text1.lower().split())
-        words2 = set(text2.lower().split())
-        
-        if not words1 or not words2:
-            return 0.0
-        
-        intersection = len(words1 & words2)
-        union = len(words1 | words2)
-        
-        return intersection / union if union > 0 else 0.0
     
     def _check_physics_feasibility(self, meta_instruction: str) -> bool:
         """

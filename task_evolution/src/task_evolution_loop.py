@@ -6,10 +6,6 @@
 2. 失败诊断和Meta-Instruction生成
 3. Meta-Instruction验证和执行
 4. Learning Contract创建和Skill Graph更新
-
-核心改进：
-1. 反思机制（Reflection）：记录失败历史，让GPT反思之前失败的原因
-2. 避免重复：生成新指令时考虑已尝试过的失败策略
 """
 
 from typing import Dict, Any, Optional, List, Tuple
@@ -43,28 +39,28 @@ class TaskEvolutionLoop:
         
         self.config = config
         
+        # 初始化各个模块
         self.failure_detector = FailureDetector(config)
         self.failure_diagnoser = FailureDiagnoser(config)
         self.meta_instruction_generator = MetaInstructionGenerator(config)
         self.success_collector = SuccessCollector(config)
         self.skill_graph = SkillGraph(config)
         
+        # 初始化Controller客户端（用于实际执行任务）
         self.controller_client = ControllerClient(config)
         
+        # 配置参数
         self.max_recursion_depth = config.get("task_evolution.max_recursion_depth", 5)
         self.max_meta_instruction_attempts = config.get("task_evolution.max_meta_instruction_attempts", 3)
         self.enable_skill_graph = config.get("task_evolution.enable_skill_graph", True)
         self.use_controller = config.get("task_evolution.use_controller", True)
-        
-        self.failed_attempts_history: List[Dict[str, Any]] = []
     
     def execute_task(
         self,
         task_description: str,
         scene_info: Optional[Dict[str, Any]] = None,
         execution_callback: Optional[callable] = None,
-        recursion_depth: int = 0,
-        failed_attempts_history: Optional[List[Dict[str, Any]]] = None
+        recursion_depth: int = 0
     ) -> Dict[str, Any]:
         """
         执行任务（主入口）
@@ -84,7 +80,6 @@ class TaskEvolutionLoop:
             execution_callback: 执行回调函数，用于实际执行任务
                                 应该接受(task_description, scene_info)并返回执行结果
             recursion_depth: 当前递归深度
-            failed_attempts_history: 之前失败的尝试历史（用于反思机制）
         
         Returns:
             执行结果字典，包含：
@@ -94,39 +89,40 @@ class TaskEvolutionLoop:
                 - skill_id: 创建的技能ID（如果成功）
                 - recursion_depth: 递归深度
         """
-        if failed_attempts_history is None:
-            failed_attempts_history = []
-        
         if recursion_depth >= self.max_recursion_depth:
             logger.warning(f"达到最大递归深度 {self.max_recursion_depth}，停止递归")
             return {
                 'success': False,
                 'error': 'max_recursion_depth_reached',
-                'recursion_depth': recursion_depth,
-                'failed_attempts_history': failed_attempts_history
+                'recursion_depth': recursion_depth
             }
         
         logger.info(f"[深度 {recursion_depth}] 开始执行任务: {task_description}")
         
+        # 步骤1: 初始尝试 - 执行任务
         execution_result = self._execute_task_with_callback(
             task_description,
             scene_info,
             execution_callback
         )
         
+        # 步骤2: 失败检测
         is_failure = self.failure_detector.detect_failure(execution_result)
         
         if not is_failure:
+            # 成功！创建Learning Contract并更新Skill Graph
             logger.info(f"[深度 {recursion_depth}] 任务执行成功: {task_description}")
             return self._handle_success(
                 task_description,
                 execution_result,
-                None,
+                None,  # 没有使用Meta-Instruction
                 recursion_depth
             )
         
+        # 步骤3: 失败诊断
         logger.info(f"[深度 {recursion_depth}] 任务执行失败，开始诊断...")
         
+        # 收集失败数据
         from src.failure_analyzer.failure_collector import FailureCollector
         failure_collector = FailureCollector(self.config)
         failure_data = failure_collector.collect_failure_data(
@@ -134,6 +130,7 @@ class TaskEvolutionLoop:
             execution_result=execution_result
         )
         
+        # 进行诊断
         failure_diagnosis = self.failure_diagnoser.diagnose(
             failure_data=failure_data,
             task_description=task_description
@@ -148,12 +145,12 @@ class TaskEvolutionLoop:
                 'confidence': 0.5
             }
         
-        logger.info(f"[深度 {recursion_depth}] 生成Meta-Instructions（含反思机制）...")
+        # 步骤4: 生成Meta-Instructions
+        logger.info(f"[深度 {recursion_depth}] 生成Meta-Instructions...")
         meta_instruction_candidates = self.meta_instruction_generator.generate_meta_instructions(
             task_description=task_description,
             failure_diagnosis=failure_diagnosis,
-            original_instruction=task_description,
-            failed_attempts_history=failed_attempts_history
+            original_instruction=task_description
         )
         
         if not meta_instruction_candidates:
@@ -162,62 +159,57 @@ class TaskEvolutionLoop:
                 'success': False,
                 'error': 'no_meta_instructions_generated',
                 'failure_diagnosis': failure_diagnosis,
-                'recursion_depth': recursion_depth,
-                'failed_attempts_history': failed_attempts_history
+                'recursion_depth': recursion_depth
             }
         
+        # 步骤5: 尝试执行Meta-Instructions
         logger.info(f"[深度 {recursion_depth}] 找到 {len(meta_instruction_candidates)} 个Meta-Instruction候选，开始验证...")
         
         for candidate_idx, candidate in enumerate(meta_instruction_candidates):
             meta_instruction = candidate.get('meta_instruction')
             logger.info(f"[深度 {recursion_depth}] 尝试候选 {candidate_idx + 1}/{len(meta_instruction_candidates)}: {meta_instruction}")
             
+            # 执行Meta-Instruction
             meta_result = self._execute_task_with_callback(
                 meta_instruction,
                 scene_info,
                 execution_callback
             )
             
+            # 检查是否成功
             is_meta_success = not self.failure_detector.detect_failure(meta_result)
             
             if is_meta_success:
+                # Meta-Instruction成功！
                 logger.info(f"[深度 {recursion_depth}] Meta-Instruction执行成功: {meta_instruction}")
                 return self._handle_success(
-                    task_description,
-                    meta_result,
-                    meta_instruction,
+                    task_description,  # 原始任务
+                    meta_result,  # Meta-Instruction的执行结果
+                    meta_instruction,  # 使用的Meta-Instruction
                     recursion_depth,
-                    candidate
+                    candidate  # Meta-Instruction候选信息
                 )
             else:
-                logger.info(f"[深度 {recursion_depth}] Meta-Instruction执行失败，记录失败历史并递归处理...")
-                
-                new_failed_attempt = {
-                    'meta_instruction': meta_instruction,
-                    'failure_reason': meta_result.get('failure_reason', 'Unknown'),
-                    'diagnosis': failure_diagnosis,
-                    'recursion_depth': recursion_depth
-                }
-                updated_failed_history = failed_attempts_history + [new_failed_attempt]
-                
+                # Meta-Instruction也失败了，递归处理
+                logger.info(f"[深度 {recursion_depth}] Meta-Instruction执行失败，递归处理...")
                 recursive_result = self.execute_task(
-                    task_description=meta_instruction,
+                    task_description=meta_instruction,  # 将Meta-Instruction作为新任务
                     scene_info=scene_info,
                     execution_callback=execution_callback,
-                    recursion_depth=recursion_depth + 1,
-                    failed_attempts_history=updated_failed_history
+                    recursion_depth=recursion_depth + 1
                 )
                 
+                # 如果递归成功，返回成功结果
                 if recursive_result.get('success'):
                     return recursive_result
         
+        # 所有Meta-Instructions都失败了
         logger.warning(f"[深度 {recursion_depth}] 所有Meta-Instructions都失败了")
         return {
             'success': False,
             'error': 'all_meta_instructions_failed',
             'meta_instruction_candidates': meta_instruction_candidates,
-            'recursion_depth': recursion_depth,
-            'failed_attempts_history': failed_attempts_history
+            'recursion_depth': recursion_depth
         }
     
     def _execute_task_with_callback(
@@ -317,19 +309,23 @@ class TaskEvolutionLoop:
         Returns:
             成功结果字典
         """
+        # 收集成功数据
         success_data = self.success_collector.collect_success_data(
             task_description=original_task_description,
             execution_result=execution_result,
             meta_instruction=meta_instruction
         )
         
+        # 保存成功数据
         success_path = self.success_collector.save_success_data(success_data)
         
+        # 创建Learning Contract
         learning_contract = LearningContract.from_success_data(
             success_data=success_data,
-            skill_id=None
+            skill_id=None  # 自动生成
         )
         
+        # 如果使用了Meta-Instruction，更新contract
         if meta_instruction:
             learning_contract.meta_instruction = meta_instruction
             if meta_candidate:
@@ -338,16 +334,20 @@ class TaskEvolutionLoop:
                     'meta_candidate': meta_candidate
                 }
         
+        # 验证Learning Contract
         if not learning_contract.validate():
             logger.warning("Learning Contract验证失败，但仍记录成功")
         else:
             logger.info(f"Learning Contract创建成功: {learning_contract.skill_id}")
         
+        # 更新Skill Graph（如果启用）
         skill_id = None
         if self.enable_skill_graph:
+            # 添加到Skill Graph
             if self.skill_graph.add_learning_contract(learning_contract):
                 skill_id = learning_contract.skill_id
                 
+                # 自动推断依赖关系
                 skill_node = self.skill_graph.nodes.get(skill_id)
                 if skill_node:
                     dependencies = self.skill_graph.infer_dependencies(skill_node)
@@ -355,8 +355,7 @@ class TaskEvolutionLoop:
                         self.skill_graph.add_edge(from_id, to_id, edge_type="enables")
                     logger.info(f"技能节点已添加到Skill Graph: {skill_id}")
                 
-                self.skill_graph.update_edge_weights()
-                
+                # 保存Skill Graph
                 self.skill_graph.save_graph()
             else:
                 logger.warning(f"无法将Learning Contract添加到Skill Graph: {learning_contract.skill_id}")

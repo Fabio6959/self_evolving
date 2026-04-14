@@ -2,16 +2,11 @@
 技能图模块
 
 实现Skill Graph数据结构，用于存储和管理技能及其依赖关系。
-核心改进：
-1. 边权重设计：edge_weight = -log(success_rate)
-2. 路径搜索：最小化负对数概率之和，等价于最大化路径成功率
 """
 
 from typing import Dict, Any, Optional, List, Set, Tuple
 from pathlib import Path
 import json
-import math
-import heapq
 import networkx as nx
 from src.utils.config import Config
 from src.utils.logger import get_logger
@@ -89,8 +84,7 @@ class SkillGraph:
             return False
     
     def add_edge(self, from_skill_id: str, to_skill_id: str, 
-                 edge_type: str = "enables",
-                 success_rate: Optional[float] = None) -> bool:
+                 edge_type: str = "enables") -> bool:
         """
         添加依赖边
         
@@ -98,7 +92,6 @@ class SkillGraph:
             from_skill_id: 源技能ID（前置技能）
             to_skill_id: 目标技能ID（依赖技能）
             edge_type: 边类型（"enables", "prerequisite", "similar"等）
-            success_rate: 边的成功率（用于计算权重），如果为None则使用目标节点的成功率
         
         Returns:
             True如果添加成功
@@ -112,28 +105,19 @@ class SkillGraph:
                 logger.warning(f"目标节点不存在: {to_skill_id}")
                 return False
             
+            # 检查是否会产生循环
             if self._would_create_cycle(from_skill_id, to_skill_id):
                 logger.warning(f"添加边会产生循环，跳过: {from_skill_id} -> {to_skill_id}")
                 return False
             
-            target_node = self.nodes[to_skill_id]
-            
-            if success_rate is None:
-                success_rate = target_node.get_success_rate()
-            
-            success_rate = max(0.001, min(1.0, success_rate))
-            
-            edge_weight = -math.log(success_rate)
-            
+            # 添加到NetworkX图
             self.graph.add_edge(
                 from_skill_id,
                 to_skill_id,
-                edge_type=edge_type,
-                success_rate=success_rate,
-                weight=edge_weight
+                edge_type=edge_type
             )
             
-            logger.debug(f"依赖边已添加: {from_skill_id} -> {to_skill_id} (success_rate={success_rate:.3f}, weight={edge_weight:.3f})")
+            logger.debug(f"依赖边已添加: {from_skill_id} -> {to_skill_id} ({edge_type})")
             return True
         
         except Exception as e:
@@ -281,165 +265,16 @@ class SkillGraph:
         """
         dependencies = []
         
+        # 查找相似技能
         similar_skills = self.find_similar_skills(new_node.meta_instruction, top_k=3)
         
         for similar_node, similarity in similar_skills:
-            if similarity > 0.3:
+            if similarity > 0.3:  # 相似度阈值
+                # 如果相似技能的成功率高，可能可以作为前置条件
                 if similar_node.get_success_rate() > 0.7:
                     dependencies.append((similar_node.skill_id, new_node.skill_id))
         
         return dependencies
-    
-    def find_highest_success_rate_path(
-        self,
-        start_skill_id: str,
-        end_skill_id: str
-    ) -> Tuple[Optional[List[str]], float, float]:
-        """
-        寻找成功率最高的路径（基于负对数概率）
-        
-        数学原理：
-        - 边权重 = -log(success_rate)
-        - 路径总权重 = Σ(-log(P_i)) = -log(Π(P_i))
-        - 最小化路径权重 = 最大化路径成功率
-        
-        Args:
-            start_skill_id: 起始技能ID
-            end_skill_id: 目标技能ID
-        
-        Returns:
-            (路径节点列表, 路径总权重, 路径成功率)
-            如果不存在路径，返回 (None, float('inf'), 0.0)
-        """
-        if start_skill_id not in self.nodes:
-            logger.warning(f"起始节点不存在: {start_skill_id}")
-            return None, float('inf'), 0.0
-        
-        if end_skill_id not in self.nodes:
-            logger.warning(f"目标节点不存在: {end_skill_id}")
-            return None, float('inf'), 0.0
-        
-        if start_skill_id == end_skill_id:
-            return [start_skill_id], 0.0, 1.0
-        
-        distances = {node_id: float('inf') for node_id in self.nodes}
-        distances[start_skill_id] = 0.0
-        predecessors = {node_id: None for node_id in self.nodes}
-        visited = set()
-        priority_queue = [(0.0, start_skill_id)]
-        
-        while priority_queue:
-            current_dist, current_node = heapq.heappop(priority_queue)
-            
-            if current_node in visited:
-                continue
-            
-            visited.add(current_node)
-            
-            if current_node == end_skill_id:
-                break
-            
-            for neighbor in self.graph.successors(current_node):
-                if neighbor in visited:
-                    continue
-                
-                edge_data = self.graph.get_edge_data(current_node, neighbor)
-                edge_weight = edge_data.get('weight', -math.log(0.5))
-                
-                new_dist = current_dist + edge_weight
-                
-                if new_dist < distances[neighbor]:
-                    distances[neighbor] = new_dist
-                    predecessors[neighbor] = current_node
-                    heapq.heappush(priority_queue, (new_dist, neighbor))
-        
-        if distances[end_skill_id] == float('inf'):
-            logger.info(f"不存在从 {start_skill_id} 到 {end_skill_id} 的路径")
-            return None, float('inf'), 0.0
-        
-        path = []
-        current = end_skill_id
-        while current is not None:
-            path.append(current)
-            current = predecessors[current]
-        path.reverse()
-        
-        total_weight = distances[end_skill_id]
-        path_success_rate = math.exp(-total_weight)
-        
-        logger.info(f"找到最优路径: {' -> '.join(path)}")
-        logger.info(f"路径总权重: {total_weight:.4f}, 路径成功率: {path_success_rate:.4f}")
-        
-        return path, total_weight, path_success_rate
-    
-    def find_best_skill_sequence(
-        self,
-        task_description: str,
-        target_skill_id: Optional[str] = None,
-        top_k_paths: int = 3
-    ) -> List[Tuple[List[str], float, float]]:
-        """
-        根据任务描述找到最优技能执行序列
-        
-        Args:
-            task_description: 任务描述
-            target_skill_id: 目标技能ID（可选，如果不提供则寻找最相关的技能）
-            top_k_paths: 返回前k条最优路径
-        
-        Returns:
-            [(路径, 权重, 成功率), ...] 列表
-        """
-        similar_skills = self.find_similar_skills(task_description, top_k=5)
-        
-        if not similar_skills:
-            logger.warning(f"未找到与任务描述相关的技能: {task_description}")
-            return []
-        
-        if target_skill_id is None:
-            target_skill_id = similar_skills[0][0].skill_id
-        
-        roots = [
-            node_id for node_id in self.nodes 
-            if len(list(self.graph.predecessors(node_id))) == 0
-        ]
-        
-        if not roots:
-            roots = [similar_skills[-1][0].skill_id]
-        
-        all_paths = []
-        
-        for root in roots:
-            path, weight, success_rate = self.find_highest_success_rate_path(
-                root, target_skill_id
-            )
-            if path:
-                all_paths.append((path, weight, success_rate))
-        
-        all_paths.sort(key=lambda x: x[1])
-        
-        return all_paths[:top_k_paths]
-    
-    def update_edge_weights(self):
-        """
-        更新所有边的权重（基于节点的最新成功率）
-        
-        应该在节点成功率变化后调用
-        """
-        updated_count = 0
-        
-        for from_id, to_id in self.graph.edges():
-            target_node = self.nodes.get(to_id)
-            if target_node:
-                success_rate = target_node.get_success_rate()
-                success_rate = max(0.001, min(1.0, success_rate))
-                edge_weight = -math.log(success_rate)
-                
-                self.graph[from_id][to_id]['success_rate'] = success_rate
-                self.graph[from_id][to_id]['weight'] = edge_weight
-                updated_count += 1
-        
-        logger.info(f"已更新 {updated_count} 条边的权重")
-        return updated_count
     
     def save_graph(self, file_path: Optional[Path] = None) -> bool:
         """
@@ -455,15 +290,14 @@ class SkillGraph:
             if file_path is None:
                 file_path = self.graph_dir / "skill_graph.json"
             
+            # 准备保存数据
             graph_data = {
                 'nodes': {node_id: node.to_dict() for node_id, node in self.nodes.items()},
                 'edges': [
                     {
                         'from': from_id,
                         'to': to_id,
-                        'edge_type': self.graph[from_id][to_id].get('edge_type', 'enables'),
-                        'success_rate': self.graph[from_id][to_id].get('success_rate', 0.5),
-                        'weight': self.graph[from_id][to_id].get('weight', -math.log(0.5))
+                        'edge_type': self.graph[from_id][to_id].get('edge_type', 'enables')
                     }
                     for from_id, to_id in self.graph.edges()
                 ],
@@ -505,6 +339,7 @@ class SkillGraph:
                 logger.warning("技能图文件为空")
                 return False
             
+            # 加载节点
             nodes_data = graph_data.get('nodes', {})
             for node_id, node_data in nodes_data.items():
                 try:
@@ -514,22 +349,16 @@ class SkillGraph:
                 except Exception as e:
                     logger.warning(f"加载节点失败 {node_id}: {e}")
             
+            # 加载边
             edges_data = graph_data.get('edges', [])
             for edge_data in edges_data:
                 try:
                     from_id = edge_data['from']
                     to_id = edge_data['to']
                     edge_type = edge_data.get('edge_type', 'enables')
-                    success_rate = edge_data.get('success_rate', 0.5)
-                    weight = edge_data.get('weight', -math.log(success_rate) if success_rate > 0 else -math.log(0.5))
                     
                     if from_id in self.nodes and to_id in self.nodes:
-                        self.graph.add_edge(
-                            from_id, to_id, 
-                            edge_type=edge_type,
-                            success_rate=success_rate,
-                            weight=weight
-                        )
+                        self.graph.add_edge(from_id, to_id, edge_type=edge_type)
                 except Exception as e:
                     logger.warning(f"加载边失败: {e}")
             
